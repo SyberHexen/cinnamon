@@ -43,6 +43,8 @@ typedef enum {
     BG_TRANSITION_BLEND,
 } BgTransition;
 
+typedef struct _PrefetchResult PrefetchResult;
+
 struct _CinnamonBackgroundDaemon
 {
     GApplication parent_instance;
@@ -87,7 +89,14 @@ struct _CinnamonBackgroundDaemon
 
     /* coalesces the redraw signals that arrive together */
     guint        redraw_id;
+    gboolean     redraw_coalesced;  /* redraw_id is the REDRAW_COALESCE_MS timeout */
     gboolean     monitors_dirty;
+
+    /* The configured picture, decoded on a thread from startup on so the
+       decode runs alongside the window and GL setup of the first draw */
+    GThread        *prefetch_thread;
+    PrefetchResult *prefetch_result;
+    char           *prefetch_uri;
 
     /* transition preference */
     GSettings   *muffin_settings;
@@ -155,6 +164,113 @@ file_mtime (const char *path)
     return (gint64) g_file_info_get_attribute_uint64 (info, G_FILE_ATTRIBUTE_TIME_MODIFIED);
 }
 
+/* Shared by the main thread and the decoding thread, each holding one
+ * reference: the main thread can drop an unwanted result without waiting for
+ * the decode, and whichever side finishes last frees it */
+struct _PrefetchResult {
+    char      *path;
+    GdkPixbuf *pixbuf;      /* NULL if it failed */
+    gint64     mtime;
+};
+
+static void
+prefetch_result_clear (gpointer data)
+{
+    PrefetchResult *result = data;
+
+    g_free (result->path);
+    g_clear_object (&result->pixbuf);
+}
+
+static void
+prefetch_result_unref (PrefetchResult *result)
+{
+    g_atomic_rc_box_release_full (result, prefetch_result_clear);
+}
+
+static gpointer
+prefetch_thread_func (gpointer data)
+{
+    PrefetchResult *result = data;
+
+    /* The mtime is read before the decode, as get_pixbuf_for_uri() does: a
+       file rewritten during the decode then fails the mtime check later and
+       is loaded again, rather than keeping the old pixels under the new mtime */
+    result->mtime = file_mtime (result->path);
+
+    g_autoptr(GdkPixbuf) stored = gdk_pixbuf_new_from_file (result->path, NULL);
+
+    if (stored)
+        result->pixbuf = gdk_pixbuf_apply_embedded_orientation (stored);
+
+    prefetch_result_unref (result);
+    return NULL;
+}
+
+/* Start decoding the configured picture, at startup: it is the slowest part
+ * of the first draw and needs neither the windows nor the monitor layout */
+static void
+start_prefetch (CinnamonBackgroundDaemon *daemon)
+{
+    g_autoptr(GSettings) settings = g_settings_new ("org.cinnamon.desktop.background");
+    g_autofree char *uri = g_settings_get_string (settings, "picture-uri");
+    g_autofree char *path = uri && uri[0] ? g_filename_from_uri (uri, NULL, NULL) : NULL;
+
+    if (!path)
+        return;
+
+    PrefetchResult *result = g_atomic_rc_box_new0 (PrefetchResult);
+    result->path = g_steal_pointer (&path);
+
+    daemon->prefetch_uri = g_steal_pointer (&uri);
+    daemon->prefetch_result = result;
+    daemon->prefetch_thread = g_thread_new ("bg-prefetch", prefetch_thread_func,
+                                            g_atomic_rc_box_acquire (result));
+}
+
+/* The prefetched picture into the cache (waiting for it if still decoding) */
+static void
+finish_prefetch (CinnamonBackgroundDaemon *daemon)
+{
+    if (!daemon->prefetch_thread)
+        return;
+
+    g_thread_join (g_steal_pointer (&daemon->prefetch_thread));
+
+    PrefetchResult *result = g_steal_pointer (&daemon->prefetch_result);
+    g_autofree char *uri = g_steal_pointer (&daemon->prefetch_uri);
+
+    if (result->pixbuf) {
+        g_debug ("    Prefetched background image %s (%dx%d)", result->path,
+                 gdk_pixbuf_get_width (result->pixbuf),
+                 gdk_pixbuf_get_height (result->pixbuf));
+
+        CachedImage *ci = g_new0 (CachedImage, 1);
+        ci->pixbuf = g_steal_pointer (&result->pixbuf);
+        ci->mtime = result->mtime;
+        g_hash_table_insert (daemon->pixbuf_cache, g_steal_pointer (&uri), ci);
+    }
+
+    prefetch_result_unref (result);
+}
+
+/* Drop a prefetch nothing asked for: the wallpaper changed before the first
+ * draw, or the draw resolved to other pictures (a slideshow, per-monitor
+ * pictures, no picture at all). The decode is not waited for: the thread
+ * frees the image itself when it is done. */
+static void
+discard_prefetch (CinnamonBackgroundDaemon *daemon)
+{
+    if (!daemon->prefetch_thread)
+        return;
+
+    g_debug ("Dropping unused prefetch of %s", daemon->prefetch_uri);
+
+    g_thread_unref (g_steal_pointer (&daemon->prefetch_thread));
+    prefetch_result_unref (g_steal_pointer (&daemon->prefetch_result));
+    g_clear_pointer (&daemon->prefetch_uri, g_free);
+}
+
 /* Load (or return cached) pixbuf for a uri, refreshing on mtime change. The
  * cache is keyed by uri so monitors sharing an image only load it once. */
 static GdkPixbuf *
@@ -162,6 +278,9 @@ get_pixbuf_for_uri (CinnamonBackgroundDaemon *daemon, const char *uri)
 {
     if (!uri || uri[0] == '\0')
         return NULL;
+
+    if (daemon->prefetch_uri && g_strcmp0 (uri, daemon->prefetch_uri) == 0)
+        finish_prefetch (daemon);
 
     g_autoptr(GError) uri_err = NULL;
     g_autofree char *path = g_filename_from_uri (uri, NULL, &uri_err);
@@ -531,6 +650,28 @@ cinnamon_background_daemon_build_render_inputs (CinnamonBackgroundDaemon *daemon
 void
 cinnamon_background_daemon_release_render_inputs (CinnamonBackgroundDaemon *daemon)
 {
+    /* A prefetch still unclaimed after a pass that resolved monitors is one
+       no draw is going to use, unless a monitor the pass didn't paint (its
+       geometry not known yet) still asks for it: a picture painted took it
+       (get_pixbuf_for_uri ()), and one not painted keeps its uri */
+    if (daemon->prefetch_uri && g_hash_table_size (daemon->resolved) > 0)
+      {
+        GHashTableIter iter;
+        gpointer value;
+        gboolean wanted = FALSE;
+
+        g_hash_table_iter_init (&iter, daemon->resolved);
+        while (!wanted && g_hash_table_iter_next (&iter, NULL, &value))
+          {
+            BgRenderInput *in = value;
+
+            wanted = g_strcmp0 (in->uri, daemon->prefetch_uri) == 0;
+          }
+
+        if (!wanted)
+            discard_prefetch (daemon);
+      }
+
     g_hash_table_remove_all (daemon->resolved);
     g_hash_table_remove_all (daemon->content);
     clear_pixbuf_cache (daemon);
@@ -610,6 +751,7 @@ redraw_cb (gpointer data)
     CinnamonBackgroundDaemon *daemon = data;
 
     daemon->redraw_id = 0;
+    daemon->redraw_coalesced = FALSE;
 
 #ifdef BG_WITH_WAYLAND
     if (daemon->monitors_dirty && daemon->wayland)
@@ -632,8 +774,28 @@ redraw_cb (gpointer data)
 static void
 queue_draw_background (CinnamonBackgroundDaemon *daemon)
 {
-    if (daemon->redraw_id == 0)
+    /* Until the first picture is up the session waits for it (Cinnamon holds
+       the desktop back), so a settings or picture change then is drawn as soon
+       as the main loop is idle. A monitor change is always coalesced, even
+       then: an idle would fire inside its burst and paint a half-built
+       layout. */
+    gboolean coalesce = daemon->ready || daemon->monitors_dirty;
+
+    if (daemon->redraw_id != 0) {
+        if (daemon->redraw_coalesced || !coalesce)
+            return;
+
+        /* A monitor change arrived behind a pending idle draw: let the burst
+           settle first */
+        g_clear_handle_id (&daemon->redraw_id, g_source_remove);
+    }
+
+    daemon->redraw_coalesced = coalesce;
+
+    if (coalesce)
         daemon->redraw_id = g_timeout_add (REDRAW_COALESCE_MS, redraw_cb, daemon);
+    else
+        daemon->redraw_id = g_idle_add (redraw_cb, daemon);
 }
 
 /* monitor hotplug */
@@ -766,6 +928,7 @@ teardown (CinnamonBackgroundDaemon *daemon)
 
     g_clear_handle_id (&daemon->redraw_id, g_source_remove);
     g_clear_handle_id (&daemon->malloc_trim_id, g_source_remove);
+    discard_prefetch (daemon);
     clear_pixbuf_cache (daemon);
 #ifdef BG_WITH_WAYLAND
     g_clear_pointer (&daemon->wayland, bg_wayland_backend_free);
@@ -841,6 +1004,8 @@ cinnamon_background_daemon_startup (GApplication *app)
     G_APPLICATION_CLASS (cinnamon_background_daemon_parent_class)->startup (app);
 
     g_debug ("Starting background daemon");
+
+    start_prefetch (daemon);
 
 #ifdef BG_WITH_WAYLAND
     if (GDK_IS_WAYLAND_DISPLAY (gdk_display_get_default ()))
