@@ -2,10 +2,12 @@
 
 const Gio = imports.gi.Gio;
 const GLib = imports.gi.GLib;
+const Gdk = imports.gi.Gdk;
+const Gtk = imports.gi.Gtk;
 const Cinnamon = imports.gi.Cinnamon;
 const Meta = imports.gi.Meta;
 
-/* The desktop portal backend, the only caller allowed to see the windows */
+/* The desktop portal backend, the only caller allowed to grab shortcuts */
 const PORTAL_BUS_NAME = 'org.freedesktop.impl.portal.desktop.xapp';
 
 const XdgAppState = {
@@ -43,6 +45,19 @@ const CinnamonPortalIface =
                 <arg type="i" direction="out" name="stride" /> \
                 <arg type="ay" direction="out" name="pixels" /> \
             </method> \
+            <method name="GrabShortcuts"> \
+                <arg type="s" direction="in" name="owner" /> \
+                <arg type="a(ss)" direction="in" name="shortcuts" /> \
+                <arg type="as" direction="out" name="failed" /> \
+            </method> \
+            <method name="UngrabShortcuts"> \
+                <arg type="s" direction="in" name="owner" /> \
+            </method> \
+            <signal name="ShortcutActivated"> \
+                <arg type="s" name="owner" /> \
+                <arg type="s" name="shortcut_id" /> \
+                <arg type="u" name="timestamp" /> \
+            </signal> \
         </interface> \
     </node>';
 
@@ -66,16 +81,30 @@ var CinnamonPortalHandler = class CinnamonPortalHandler {
             this._watchWindow(actor.meta_window);
         global.display.connect('notify::focus-window', () => this._queueWindowsChanged());
 
+        /* org.freedesktop.impl.portal.GlobalShortcuts: the keybindings the
+         * portal grabbed, by owner (the portal's session) */
+        this._shortcutGrabs = new Map();
+        this._nextShortcutGrab = 0;
+        /* Muffin's action ids of the shortcuts we let go; Muffin looks keys up
+         * in a table it rebuilds when idle, so for a moment they still show
+         * up there. Ids are never reused. */
+        this._releasedActions = new Set();
         this._portalOwner = null;
         // Whether the name watcher answered, or the bus was asked once
         this._portalOwnerKnown = false;
         Gio.bus_watch_name_on_connection(Gio.DBus.session, PORTAL_BUS_NAME,
                                          Gio.BusNameWatcherFlags.NONE,
                                          (connection, name, owner) => {
+                                             // the same owner, already known
+                                             // (see _isFromPortal()), keeps
+                                             // its shortcuts
+                                             if (owner !== this._portalOwner)
+                                                 this._ungrabAllShortcuts();
                                              this._portalOwner = owner;
                                              this._portalOwnerKnown = true;
                                          },
                                          () => {
+                                             this._ungrabAllShortcuts();
                                              this._portalOwner = null;
                                              this._portalOwnerKnown = true;
                                          });
@@ -230,8 +259,8 @@ var CinnamonPortalHandler = class CinnamonPortalHandler {
         invocation.return_value(this._thumbnailVariant(result));
     }
 
-    /* Window lists and window and screen contents are only for the portal
-     * backend, which asks the user first. */
+    /* Window lists, window and screen contents and global key grabs are
+     * only for the portal backend, which asks the user first. */
     _isFromPortal(invocation) {
         // Called before the name watcher's first answer (right after Cinnamon
         // started): ask the bus who owns the portal's name (a blocking call,
@@ -262,5 +291,132 @@ var CinnamonPortalHandler = class CinnamonPortalHandler {
         invocation.return_error_literal(Gio.DBusError, Gio.DBusError.ACCESS_DENIED,
                                         'Only the desktop portal can call this');
         return false;
+    }
+
+    _ungrabShortcuts(owner) {
+        const names = this._shortcutGrabs.get(owner);
+
+        if (!names)
+            return;
+
+        const keybindingManager = imports.ui.main.keybindingManager;
+        for (let name of names) {
+            const [actionId] = keybindingManager._lookupEntry(name);
+            if (actionId !== Meta.KeyBindingAction.NONE)
+                this._releasedActions.add(actionId);
+            keybindingManager.removeHotKey(name);
+        }
+        this._shortcutGrabs.delete(owner);
+    }
+
+    /* The keys an accelerator stands for: its key codes and the real
+     * modifier mask Muffin matches them with. Null when GTK can't read it
+     * (Muffin reads a few forms GTK doesn't). */
+    _resolveAccelerator(accelerator) {
+        const display = Gdk.Display.get_default();
+        if (!display)
+            return null;
+
+        const [keyval, keycodes, mods] = Gtk.accelerator_parse_with_keycode(accelerator);
+        if (!keyval || !keycodes || keycodes.length === 0)
+            return null;
+
+        /* <Super> and friends are virtual; Muffin uses the Mod key they sit on */
+        const [, realMods] = Gdk.Keymap.get_for_display(display).map_virtual_modifiers(mods);
+        return { keycodes: keycodes, mask: realMods & 0xff };
+    }
+
+    _acceleratorsMatch(a, resolvedA, b) {
+        const resolvedB = this._resolveAccelerator(b);
+
+        if (resolvedA && resolvedB)
+            return resolvedA.mask === resolvedB.mask &&
+                   resolvedA.keycodes.some(code => resolvedB.keycodes.includes(code));
+
+        return a.toLowerCase() === b.trim().toLowerCase();
+    }
+
+    /* Whether the accelerator is already a Cinnamon, window manager or
+     * other application's portal shortcut. Muffin itself would bind the
+     * same keys twice without complaint. */
+    _isAcceleratorTaken(accelerator) {
+        const resolved = this._resolveAccelerator(accelerator);
+
+        /* The window manager's own bindings (and everything else Muffin has
+         * indexed so far) */
+        if (resolved) {
+            for (let keycode of resolved.keycodes) {
+                const action = global.display.get_keybinding_action(keycode, resolved.mask);
+                if (action !== Meta.KeyBindingAction.NONE &&
+                    !this._releasedActions.has(action))
+                    return true;
+            }
+        }
+
+        /* Cinnamon's bindings, custom and media keys, applet hotkeys and
+         * portal shortcuts, including ones added a moment ago that Muffin
+         * hasn't indexed yet */
+        const keybindingManager = imports.ui.main.keybindingManager;
+        for (let entry of keybindingManager.bindings.values()) {
+            for (let binding of entry.bindings || []) {
+                if (binding && binding.trim() &&
+                    this._acceleratorsMatch(accelerator, resolved, binding))
+                    return true;
+            }
+        }
+
+        return false;
+    }
+
+    _ungrabAllShortcuts() {
+        for (let owner of [...this._shortcutGrabs.keys()])
+            this._ungrabShortcuts(owner);
+    }
+
+    /* Grabs the (shortcut id, accelerator) pairs for an owner, in place of
+     * what it grabbed before; returns the ids that couldn't be grabbed (the
+     * accelerator is invalid or already taken) */
+    GrabShortcutsAsync(params, invocation) {
+        if (!this._isFromPortal(invocation))
+            return;
+
+        const [owner, shortcuts] = params;
+        const keybindingManager = imports.ui.main.keybindingManager;
+        const names = [];
+        const failed = [];
+
+        this._ungrabShortcuts(owner);
+
+        for (let [id, accelerator] of shortcuts) {
+            accelerator = accelerator.trim();
+            if (!accelerator || this._isAcceleratorTaken(accelerator)) {
+                failed.push(id);
+                continue;
+            }
+
+            const name = 'portal-shortcut-' + this._nextShortcutGrab++;
+            /* The time of the key press being handled */
+            const callback = () => {
+                this._dbusImpl.emit_signal('ShortcutActivated',
+                                           new GLib.Variant('(ssu)', [owner, id, global.get_current_time()]));
+            };
+
+            if (keybindingManager.addHotKeyArray(name, [accelerator], callback))
+                names.push(name);
+            else
+                failed.push(id);
+        }
+
+        this._shortcutGrabs.set(owner, names);
+        invocation.return_value(new GLib.Variant('(as)', [failed]));
+    }
+
+    UngrabShortcutsAsync(params, invocation) {
+        if (!this._isFromPortal(invocation))
+            return;
+
+        const [owner] = params;
+        this._ungrabShortcuts(owner);
+        invocation.return_value(null);
     }
 }
