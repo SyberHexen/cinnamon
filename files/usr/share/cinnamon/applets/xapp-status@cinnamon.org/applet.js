@@ -23,7 +23,9 @@ const VERTICAL_STYLE = 'padding-left: 0; padding-right: 0; padding-top: 2px; pad
  * closed to the tray. An icon with no known monitor, or whose monitor has no
  * such panel, shows on the primary monitor's panel. With all the applets on
  * one monitor, every applet shows every icon, as before. */
-const busPids = new Map();        // unique bus name -> process id
+const busPids = new Map();        // bus name -> process id, as the bus told it
+const busPidLookups = new Map();  // bus name -> lookup waiting for the bus
+let nameOwnerChangedId = 0;
 
 /* application -> monitor, kept across sessions, so an application that
  * starts in the tray (no window yet) goes where it was last time. A monitor
@@ -162,58 +164,180 @@ function stableKey(owner) {
     return owner.stable;
 }
 
-/* Who an icon belongs to, from its name: StatusNotifierItem ids carry the
- * process id ("org.freedesktop.statusnotifieritem-<pid>-<n>", Chromium and
- * Electron), a unique bus name gives it through the bus, anything else is
- * an application name matched against the windows' class and app id. */
-function iconOwner(name) {
-    name = name || "";
-
-    let m = name.match(/statusnotifieritem-(\d+)-\d+$/);
-    if (m) {
-        return { pid: parseInt(m[1]), key: "pid:" + m[1] };
+/* The process id behind a bus name, as the bus knows it. It's asked for
+ * asynchronously (this is the compositor's thread on Wayland): returns the
+ * id if it's known, otherwise asks the bus and returns undefined, and
+ * callback(pid) is called with the answer (0 if the bus doesn't know the
+ * name). Answers are kept until the name gets a new owner or goes away;
+ * failures aren't kept. */
+function busPid(busName, callback) {
+    let pid = busPids.get(busName);
+    if (pid !== undefined) {
+        return pid;
     }
 
-    if (name.startsWith(":")) {
-        let pid = busPids.get(name);
+    let lookup = busPidLookups.get(busName);
+    if (lookup) {
+        lookup.callbacks.push(callback);
+        return undefined;
+    }
 
-        if (pid === undefined) {
-            pid = 0;
-            try {
-                let reply = Gio.DBus.session.call_sync("org.freedesktop.DBus",
-                                                       "/org/freedesktop/DBus",
-                                                       "org.freedesktop.DBus",
-                                                       "GetConnectionUnixProcessID",
-                                                       new GLib.Variant("(s)", [name]),
-                                                       null, Gio.DBusCallFlags.NONE, 500, null);
-                pid = reply.deep_unpack()[0];
-            } catch (e) {
+    lookup = { callbacks: [callback], stale: false };
+    busPidLookups.set(busName, lookup);
+
+    Gio.DBus.session.call("org.freedesktop.DBus",
+                          "/org/freedesktop/DBus",
+                          "org.freedesktop.DBus",
+                          "GetConnectionUnixProcessID",
+                          new GLib.Variant("(s)", [busName]),
+                          null, Gio.DBusCallFlags.NONE, 5000, null, (connection, result) => {
+        /* 0: the bus doesn't know the name; -1: no answer (a timeout at a
+         * busy login), which may come another time */
+        let pid = 0;
+        try {
+            pid = connection.call_finish(result).deep_unpack()[0];
+        } catch (e) {
+            if (!e.matches(Gio.DBusError, Gio.DBusError.NAME_HAS_NO_OWNER)) {
+                pid = -1;
             }
-            busPids.set(name, pid);
         }
 
+        if (busPidLookups.get(busName) === lookup) {
+            busPidLookups.delete(busName);
+        }
+        /* Not kept if the name changed owner while it was asked for */
+        if (pid > 0 && !lookup.stale) {
+            busPids.set(busName, pid);
+        }
+
+        for (let cb of lookup.callbacks) {
+            try {
+                cb(busName, pid);
+            } catch (e) {
+                global.logError(e);
+            }
+        }
+    });
+
+    return undefined;
+}
+
+/* Forget the process id of a bus name when it changes owner (a restarted
+ * application owning the same well-known name) */
+function watchBusNames() {
+    if (nameOwnerChangedId > 0) {
+        return;
+    }
+
+    nameOwnerChangedId = Gio.DBus.session.signal_subscribe("org.freedesktop.DBus",
+                                                           "org.freedesktop.DBus",
+                                                           "NameOwnerChanged",
+                                                           "/org/freedesktop/DBus",
+                                                           null, Gio.DBusSignalFlags.NONE,
+                                                           (connection, sender, path, iface, signal, params) => {
+        let [name] = params.deep_unpack();
+        busPids.delete(name);
+
+        let lookup = busPidLookups.get(name);
+        if (lookup) {
+            lookup.stale = true;
+        }
+    });
+}
+
+function unwatchBusNames() {
+    if (nameOwnerChangedId > 0) {
+        Gio.DBus.session.signal_unsubscribe(nameOwnerChangedId);
+        nameOwnerChangedId = 0;
+    }
+    busPids.clear();
+}
+
+/* Who an icon belongs to: the process behind it, from the bus name of the
+ * StatusNotifierItem it comes from (xapp-sn-watcher puts it in the icon's
+ * metadata) or from its name when that is a bus name, and its name, an
+ * application name matched against the windows' class and app id when the
+ * process has no windows (a tray helper process) or isn't known.
+ *
+ * The bus is asked first: a StatusNotifierItem name carries a process id too
+ * ("org.kde.StatusNotifierItem-<pid>-<n>"), but in a sandbox (Flatpak) that's
+ * the sandbox's own id, so it's only used when the bus doesn't know the
+ * name. While the bus hasn't answered yet the owner is "pending", and
+ * callback(busName, pid) is called with the answer. Names in failed (bus
+ * names the bus didn't know) aren't asked for again. */
+function iconOwner(name, busName, failed, callback) {
+    name = name || "";
+    let lowerName = name.toLowerCase();
+
+    let busNames = [];
+    if (busName) {
+        busNames.push(busName);
+    }
+    if (name != busName && (name.match(/statusnotifieritem-\d+-\d+$/i) || name.startsWith(":"))) {
+        busNames.push(name);
+    }
+
+    let pid = 0;
+    for (let candidate of busNames) {
+        if (failed.has(candidate)) {
+            continue;
+        }
+
+        pid = busPid(candidate, callback);
+        if (pid === undefined) {
+            return { pid: 0, key: lowerName, name: lowerName, pending: true };
+        }
         if (pid) {
-            return { pid: pid, key: "pid:" + pid };
+            break;
         }
     }
 
-    return { pid: 0, key: name.toLowerCase() };
+    if (!pid) {
+        for (let candidate of busNames) {
+            let m = candidate.match(/statusnotifieritem-(\d+)-\d+$/i);
+            if (m) {
+                pid = parseInt(m[1]);
+                break;
+            }
+        }
+    }
+
+    if (pid) {
+        return { pid: pid, key: "pid:" + pid, name: lowerName };
+    }
+
+    return { pid: 0, key: lowerName, name: lowerName };
+}
+
+/* The bus name of the StatusNotifierItem an icon comes from, if any */
+function iconBusName(proxy) {
+    try {
+        let metadata = JSON.parse(proxy.metadata || "{}");
+        if (typeof metadata["sn-bus-name"] == "string") {
+            return metadata["sn-bus-name"];
+        }
+    } catch (e) {
+    }
+    return null;
 }
 
 function ownerWindows(owner) {
     let tracker = Cinnamon.WindowTracker.get_default();
 
-    return global.display.list_windows(0).filter(w => {
+    let windows = global.display.list_windows(0).filter(w => {
         let type = w.get_window_type();
-        if (type != Meta.WindowType.NORMAL && type != Meta.WindowType.DIALOG) {
-            return false;
-        }
+        return type == Meta.WindowType.NORMAL || type == Meta.WindowType.DIALOG;
+    });
 
-        if (owner.pid) {
-            return w.get_pid() == owner.pid;
+    if (owner.pid) {
+        let own = windows.filter(w => w.get_pid() == owner.pid);
+        if (own.length > 0) {
+            return own;
         }
+    }
 
-        let key = owner.key;
+    let key = owner.name;
+    return windows.filter(w => {
         let wmClass = (w.get_wm_class() || "").toLowerCase();
         let wmInstance = (w.get_wm_class_instance() || "").toLowerCase();
         let app = tracker.get_window_app(w);
@@ -240,10 +364,21 @@ function ownerMonitor(owner) {
         if (monitor >= 0) {
             let key = stableKey(owner);
             let id = monitorIds.get(monitor);
-            /* Not saved under a bus name, which another program may have
-             * in the next session, nor while the monitor identities are
-             * being refreshed (they can be out of date) */
-            if (!isBusName(key) && id !== undefined && !monitorIdsPending &&
+            /* A process id means nothing in the next session (a sandboxed
+             * application, or one whose command line couldn't be read): kept
+             * under the icon's name then, where the restore looks too */
+            if (key.startsWith("pid:")) {
+                key = owner.name || null;
+            }
+            /* ... unless that is a bus name, which another program may have
+             * in the next session */
+            if (isBusName(key)) {
+                key = null;
+            }
+            /* Not saved while the bus hasn't said whose icon it is, or while
+             * the monitor identities are being refreshed (they can be out
+             * of date) */
+            if (key && id !== undefined && !owner.pending && !monitorIdsPending &&
                 lastMonitors.get(key) !== id) {
                 lastMonitors.set(key, id);
                 saveMonitors();
@@ -254,6 +389,10 @@ function ownerMonitor(owner) {
 
     /* Not by a bus name, which another program may have now */
     let saved = isBusName(stableKey(owner)) ? undefined : lastMonitors.get(stableKey(owner));
+    if (saved === undefined && owner.name && !isBusName(owner.name)) {
+        /* Remembered by the icon's name (before its program was known) */
+        saved = lastMonitors.get(owner.name);
+    }
     if (typeof saved == "number") {
         return saved;
     }
@@ -357,6 +496,7 @@ class XAppStatusIcon {
         this.applet = applet;
         this.proxy = proxy;
         this._wantVisible = true;
+        this._destroyed = false;
 
         this.iconName = null;
         this.icon_loader_handle = null;
@@ -414,6 +554,8 @@ class XAppStatusIcon {
         }
         if ('Name' in prop_names) {
             this.applet.sortIcons();
+        }
+        if ('Name' in prop_names || 'Metadata' in prop_names) {
             /* Whose icon it is can come after the icon: place it again */
             this.updateVisible();
         }
@@ -567,13 +709,54 @@ class XAppStatusIcon {
     /* The application the icon belongs to; its name can come after the icon */
     get owner() {
         let name = this.proxy.name || "";
+        let busName = iconBusName(this.proxy);
 
-        if (this._ownerName !== name) {
+        if (this._ownerName !== name || this._ownerBusName !== busName) {
             this._ownerName = name;
-            this._owner = iconOwner(name);
+            this._ownerBusName = busName;
+            this._failedBusNames = new Set();
+            this._busRetries = null;
+            this._owner = null;
+        }
+
+        if (!this._owner) {
+            this._owner = iconOwner(name, busName, this._failedBusNames,
+                                    (answeredName, pid) => this._onBusPid(answeredName, pid));
         }
 
         return this._owner;
+    }
+
+    /* The bus told the process behind one of the icon's bus names: place the
+     * icon again */
+    _onBusPid(busName, pid) {
+        if (this._destroyed) {
+            return;
+        }
+
+        /* A name the bus doesn't know isn't asked again; one it didn't
+         * answer for is, a few times */
+        if (pid > 0) {
+            if (this._busRetries) {
+                this._busRetries.delete(busName);
+            }
+        } else if (pid == 0) {
+            this._failedBusNames.add(busName);
+        } else {
+            if (!this._busRetries) {
+                this._busRetries = new Map();
+            }
+            let retries = (this._busRetries.get(busName) || 0) + 1;
+            this._busRetries.set(busName, retries);
+            if (retries >= 3) {
+                this._failedBusNames.add(busName);
+            }
+        }
+
+        if (this._owner && this._owner.pending) {
+            this._owner = null;
+            this.updateVisible();
+        }
     }
 
     updateVisible() {
@@ -692,6 +875,7 @@ class XAppStatusIcon {
     }
 
     destroy() {
+        this._destroyed = true;
         this.proxy.disconnect(this._proxy_prop_change_id);
         this._proxy_prop_change_id = 0;
         this.icon_loader_handle = null;
@@ -757,6 +941,7 @@ class CinnamonXAppStatusApplet extends Applet.Applet {
         this.signalManager.connect(global.settings, "changed::panels-enabled", this.queueIconMonitorsUpdate, this);
 
         trayApplets.add(this);
+        watchBusNames();
         refreshMonitorIds();
     }
 
@@ -990,6 +1175,9 @@ class CinnamonXAppStatusApplet extends Applet.Applet {
         }
 
         trayApplets.delete(this);
+        if (trayApplets.size == 0) {
+            unwatchBusNames();
+        }
 
         this.signalManager.disconnectAllSignals();
 
