@@ -98,21 +98,25 @@ var CloseDialog = GObject.registerClass({
         this._updateScale();
     }
 
-    _addWindowEffect() {
-        // We set the effect on the surface actor, so the dialog itself
-        // (which is a child of the MetaWindowActor) does not get the
-        // effect applied itself.
+    // What the window shows: the children of its MetaWindowActor, but the
+    // dialog itself, which is one too. That's its surfaces, and the frame
+    // Muffin draws for a Wayland window.
+    _getWindowContentActors() {
         let windowActor = this._window.get_compositor_private();
-        let surfaceActor = windowActor.get_first_child();
-        let effect = new Clutter.BrightnessContrastEffect();
-        effect.set_brightness(FROZEN_WINDOW_BRIGHTNESS);
-        surfaceActor.add_effect_with_name("cinnamon-frozen-window", effect);
+        return windowActor.get_children().filter(child => child !== this._dialog);
+    }
+
+    _addWindowEffect() {
+        for (let actor of this._getWindowContentActors()) {
+            let effect = new Clutter.BrightnessContrastEffect();
+            effect.set_brightness(FROZEN_WINDOW_BRIGHTNESS);
+            actor.add_effect_with_name("cinnamon-frozen-window", effect);
+        }
     }
 
     _removeWindowEffect() {
-        let windowActor = this._window.get_compositor_private();
-        let surfaceActor = windowActor.get_first_child();
-        surfaceActor.remove_effect_by_name("cinnamon-frozen-window");
+        for (let actor of this._getWindowContentActors())
+            actor.remove_effect_by_name("cinnamon-frozen-window");
     }
 
     _onWait() {
