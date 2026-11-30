@@ -813,8 +813,22 @@ var WindowManager = class WindowManager {
             mode: Clutter.AnimationMode.EASE_OUT_QUAD,
         });
 
-        actor.translation_x = -targetRect.x + sourceRect.x;
-        actor.translation_y = -targetRect.y + sourceRect.y;
+        // The actor is the window's buffer, which can be larger than its
+        // frame (client-side shadows, invisible borders). Place it so that its
+        // frame, not its buffer, starts where the clone does, and show only
+        // the frame while it animates, as the clone does: scaled up, those
+        // margins reached past the window's monitor onto the next one.
+        let bufferRect = actor.meta_window.get_buffer_rect();
+        let frameX = targetRect.x - bufferRect.x;
+        let frameY = targetRect.y - bufferRect.y;
+
+        if (!actor.has_clip) {
+            actor.set_clip(frameX, frameY, targetRect.width, targetRect.height);
+            actor.__sizeChangeClip = true;
+        }
+
+        actor.translation_x = -targetRect.x + sourceRect.x + frameX * (1 - 1 / scaleX);
+        actor.translation_y = -targetRect.y + sourceRect.y + frameY * (1 - 1 / scaleY);
 
         // Now set scale the actor to size it as the clone.
         actor.scale_x = 1 / scaleX;
@@ -854,6 +868,10 @@ var WindowManager = class WindowManager {
             actor.scale_y = 1.0;
             actor.translation_x = 0;
             actor.translation_y = 0;
+            if (actor.__sizeChangeClip) {
+                actor.remove_clip();
+                delete actor.__sizeChangeClip;
+            }
             this._clearSizeAnimationInfo(actor);
         }
 
