@@ -229,6 +229,7 @@ files/usr/share/cinnamon/applets/a11y@cinnamon.org/applet.js
 files/usr/share/cinnamon/applets/calendar@cinnamon.org/applet.js
 files/usr/share/cinnamon/applets/calendar@cinnamon.org/calendar.js
 files/usr/share/cinnamon/applets/calendar@cinnamon.org/eventView.js
+files/usr/share/cinnamon/applets/clipboard@cinnamon.org/applet.js
 files/usr/share/cinnamon/applets/expo@cinnamon.org/applet.js
 files/usr/share/cinnamon/applets/grouped-window-list@cinnamon.org/appGroup.js
 files/usr/share/cinnamon/applets/grouped-window-list@cinnamon.org/applet.js

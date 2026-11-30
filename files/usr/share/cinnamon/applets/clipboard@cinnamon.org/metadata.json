@@ -1,0 +1,7 @@
+{
+    "uuid": "clipboard@cinnamon.org",
+    "name": "Clipboard",
+    "description": "Keeps a history of the text and pictures you copy, to copy them again",
+    "icon": "xsi-edit-paste",
+    "max-instances": 1
+}
