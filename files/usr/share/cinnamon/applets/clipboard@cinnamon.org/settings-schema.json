@@ -1,0 +1,46 @@
+{
+    "section1": {
+        "type": "section",
+        "description": "History"
+    },
+    "historySize": {
+        "type": "spinbutton",
+        "default": 25,
+        "min": 5,
+        "max": 200,
+        "step": 5,
+        "units": "items",
+        "description": "History size"
+    },
+    "includeImages": {
+        "type": "switch",
+        "default": true,
+        "description": "Keep pictures"
+    },
+    "keepAfterLogout": {
+        "type": "switch",
+        "default": false,
+        "description": "Remember the history after logging out",
+        "tooltip": "The history is saved unencrypted in your home folder."
+    },
+    "section2": {
+        "type": "section",
+        "description": "Behavior"
+    },
+    "pasteOnSelect": {
+        "type": "switch",
+        "default": false,
+        "description": "Paste an item when it is chosen",
+        "tooltip": "Presses Ctrl+V in the focused window after copying the item. Terminals use Ctrl+Shift+V instead."
+    },
+    "keyOpen": {
+        "type": "keybinding",
+        "default": "<Super>v",
+        "description": "Show the clipboard history",
+        "tooltip": "Set keybinding(s) to show the clipboard history."
+    },
+    "paused": {
+        "type": "generic",
+        "default": false
+    }
+}
