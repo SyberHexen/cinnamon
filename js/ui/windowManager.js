@@ -771,14 +771,10 @@ var WindowManager = class WindowManager {
         actorClone.set_position(oldFrameRect.x, oldFrameRect.y);
         actorClone.set_size(oldFrameRect.width, oldFrameRect.height);
 
-        // A size change during the last one's animation: that animation's
-        // clip (the window's old frame) would cut off the window's new size
-        if (actor.__sizeChangeClip) {
-            actor.remove_clip();
-            delete actor.__sizeChangeClip;
-        }
-        if (this._clearSizeAnimationInfo(actor))
-            this._cinnamonwm.completed_size_change(actor);
+        // A size change that comes before the last one is over ends that one:
+        // its animation if it started (its size change was completed then),
+        // or its wait for the window's new size, which completes it.
+        this._sizeChangeWindowDone(cinnamonwm, actor);
 
         let destroyId = actor.connect('destroy', () => {
             this._clearSizeAnimationInfo(actor);
@@ -881,8 +877,10 @@ var WindowManager = class WindowManager {
             this._clearSizeAnimationInfo(actor);
         }
 
-        if (this._resizePending.delete(actor))
+        if (this._resizePending.delete(actor)) {
+            this._clearSizeAnimationInfo(actor);
             this._cinnamonwm.completed_size_change(actor);
+        }
     }
 
     _filterKeybinding(shellwm, binding) {
