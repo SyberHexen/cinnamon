@@ -5,6 +5,7 @@ from bin import util
 from xapp.GSettingsWidgets import *
 
 X11_FRACTIONAL_FEATURE = "x11-randr-fractional-scaling"
+XWAYLAND_SCALING_FACTOR_KEY = "xwayland-scaling-factor"
 
 class Module:
     name = "display"
@@ -68,6 +69,19 @@ class Module:
 
                 widget = GSettingsComboBox(_("Fractional scaling mode"), "org.cinnamon.muffin.x11", "fractional-scale-mode", scale_mode_options)
                 settings.add_reveal_row(widget, "org.cinnamon.muffin", "experimental-features", [], lambda val, vals: X11_FRACTIONAL_FEATURE in val)
+            else:
+                self.wayland_settings = Gio.Settings(schema_id="org.cinnamon.muffin.wayland")
+
+                if self.wayland_settings.props.settings_schema.has_key(XWAYLAND_SCALING_FACTOR_KEY):
+                    switch = Switch(_("Scale X11 applications by the system"))
+                    switch.set_tooltip_text(_("On: every X11 application is shown at the right size, slightly soft on monitors scaled to a fraction such as 125%.\n"
+                                              "Off: X11 applications that support scaling stay sharp on scaled monitors, others look small."))
+                    settings.add_row(switch)
+                    self.xwayland_switch = switch.content_widget
+
+                    self.xwayland_scaling_factor_changed(self.wayland_settings, XWAYLAND_SCALING_FACTOR_KEY)
+                    self.wayland_settings.connect("changed::" + XWAYLAND_SCALING_FACTOR_KEY, self.xwayland_scaling_factor_changed)
+                    self.xwayland_switch.connect("notify::active", self.xwayland_switch_toggled)
 
     def experimental_features_changed(self, settings, key):
         self.fractional_switch.freeze_notify()
@@ -85,6 +99,22 @@ class Module:
             features.append(X11_FRACTIONAL_FEATURE)
 
         self.muffin_settings.set_strv("experimental-features", features)
+
+    def xwayland_scaling_factor_changed(self, settings, key):
+        self.xwayland_switch.freeze_notify()
+        # 1 is the system's scaling; another factor is a setting of its own
+        self.xwayland_switch.set_active(settings.get_double(key) == 1)
+        self.xwayland_switch.thaw_notify()
+
+    def xwayland_switch_toggled(self, switch, pspec):
+        active = self.wayland_settings.get_double(XWAYLAND_SCALING_FACTOR_KEY) == 1
+        if switch.get_active() == active:
+            return
+
+        if switch.get_active():
+            self.wayland_settings.set_double(XWAYLAND_SCALING_FACTOR_KEY, 1)
+        else:
+            self.wayland_settings.reset(XWAYLAND_SCALING_FACTOR_KEY)
 
     def on_navigate_out_of_module(self):
         if self.display_c_widget:
