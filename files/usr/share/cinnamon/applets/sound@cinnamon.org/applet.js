@@ -41,6 +41,7 @@ const COVER_SIZE = 300;
 const CINNAMON_DESKTOP_SOUNDS = "org.cinnamon.desktop.sound";
 const OVERAMPLIFICATION_KEY = "allow-amplified-volume";
 const OVERAMPLIFICATION_MIC_KEY = "allow-amplified-mic";
+const HIDDEN_DEVICES_KEY = "hidden-devices";
 
 class ControlButton {
     constructor(icon, tooltip, callback, small = false) {
@@ -944,6 +945,8 @@ class CinnamonSoundApplet extends Applet.TextIconApplet {
 
         this._streams = [];
         this._devices = [];
+        this._activeDeviceIds = { output: null, input: null };
+        this._shownDevices = { output: 0, input: 0 };
         this._recordingAppsNum = 0;
 
         this._output = null;
@@ -1026,7 +1029,11 @@ class CinnamonSoundApplet extends Applet.TextIconApplet {
 
         this._soundSettingsIds = [
             this._sound_settings.connect("changed::" + OVERAMPLIFICATION_KEY, () => this._on_overamplification_change(true)),
-            this._sound_settings.connect("changed::" + OVERAMPLIFICATION_MIC_KEY, () => this._on_mic_overamplification_change(true))
+            this._sound_settings.connect("changed::" + OVERAMPLIFICATION_MIC_KEY, () => this._on_mic_overamplification_change(true)),
+            this._sound_settings.connect("changed::" + HIDDEN_DEVICES_KEY, () => {
+                this._updateDeviceVisibility("output");
+                this._updateDeviceVisibility("input");
+            })
         ];
         this._on_overamplification_change(false);
         this._on_mic_overamplification_change(false);
@@ -1581,7 +1588,7 @@ class CinnamonSoundApplet extends Applet.TextIconApplet {
 
     _updateInputSectionVisibility() {
         let recording = this._recordingAppsNum > 0;
-        let canSwitchInput = this._selectInputDeviceItem.menu.numMenuItems > 1;
+        let canSwitchInput = this._shownDevices.input > 1;
 
         // The input section is useful while an app records, or whenever there is
         // more than one input device to choose from.
@@ -1602,11 +1609,46 @@ class CinnamonSoundApplet extends Applet.TextIconApplet {
 
         let selectItem = this["_select" + type[0].toUpperCase() + type.slice(1) + "DeviceItem"];
         selectItem.menu.addMenuItem(item);
-        //show the menu if we have more than two devices
-        if(selectItem.menu.numMenuItems > 1)
-            selectItem.actor.show();
 
-        this._devices.push({id: id, type: type, item: item});
+        let key = this._getDeviceKey(device);
+        this._devices.push({id: id, type: type, item: item, key: key});
+
+        this._updateDeviceVisibility(type);
+    }
+
+    // The same key as the sound settings: card description and port. Devices without
+    // a port (virtual, network and combined sinks) all have an empty card description,
+    // so their sink or source name is added to tell them apart.
+    _getDeviceKey(device) {
+        let port = device.port_name || "";
+        let key = device.origin + ":" + port;
+        if (!port) {
+            let stream = this._control.get_stream_from_device(device);
+            if (stream && stream.name)
+                key += ":" + stream.name;
+        }
+        return key;
+    }
+
+    // Hide the devices the user hid in the sound settings, except the active one.
+    _updateDeviceVisibility(type) {
+        let hidden = this._sound_settings.get_strv(HIDDEN_DEVICES_KEY);
+        let shown = 0;
+
+        for (let device of this._devices) {
+            if (device.type !== type)
+                continue;
+
+            let visible = device.id === this._activeDeviceIds[type] || !hidden.includes(device.key);
+            device.item.actor.visible = visible;
+            if (visible)
+                shown++;
+        }
+        this._shownDevices[type] = shown;
+
+        // show the menu if there is more than one device to choose from
+        let selectItem = this["_select" + type[0].toUpperCase() + type.slice(1) + "DeviceItem"];
+        selectItem.actor.visible = shown > 1;
 
         if (type === "input")
             this._updateInputSectionVisibility();
@@ -1619,15 +1661,8 @@ class CinnamonSoundApplet extends Applet.TextIconApplet {
                 if (device.item)
                     device.item.destroy();
 
-                //hide submenu if showing them is unnecessary
-                let selectItem = this["_select" + type[0].toUpperCase() + type.slice(1) + "DeviceItem"];
-                if (selectItem.menu.numMenuItems <= 1)
-                    selectItem.actor.hide();
-
                 this._devices.splice(i, 1);
-
-                if (type === "input")
-                    this._updateInputSectionVisibility();
+                this._updateDeviceVisibility(type);
                 break;
             }
         }
@@ -1640,6 +1675,9 @@ class CinnamonSoundApplet extends Applet.TextIconApplet {
             if (this._devices[i].type === type)
                 this._devices[i].item.setShowDot(id === this._devices[i].id);
         }
+
+        this._activeDeviceIds[type] = id;
+        this._updateDeviceVisibility(type);
     }
 
     _onStreamAdded(control, id) {
