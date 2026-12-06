@@ -116,6 +116,236 @@ function _getPropertyTarget(actor, propName) {
     throw new Error(`Invalid property name ${propName}`);
 }
 
+// The monitors an animation of @actor is drawn on, or null if that is unknown
+function _getAnimationMonitors(actor) {
+    const Main = imports.ui.main;
+    let layoutManager = Main.layoutManager;
+
+    // Animations before the layout exists (startup) inhibit everywhere
+    if (!layoutManager || !(actor instanceof Clutter.Actor))
+        return null;
+
+    const Panel = imports.ui.panel;
+
+    // A hidden panel and its contents are off-screen, next to its monitor
+    for (let a = actor; a; a = a.get_parent()) {
+        let owner = a._delegate || a;
+        if (owner instanceof Panel.Panel)
+            return owner.monitorIndex >= 0 && owner.monitorIndex < layoutManager.monitors.length
+                ? [owner.monitorIndex] : null;
+    }
+
+    let [x, y] = actor.get_transformed_position();
+    let [w, h] = actor.get_transformed_size();
+    if (!(w > 0 && h > 0))
+        return null;
+
+    let monitors = [];
+    layoutManager.monitors.forEach((monitor, i) => {
+        if (x < monitor.x + monitor.width && x + w > monitor.x &&
+            y < monitor.y + monitor.height && y + h > monitor.y)
+            monitors.push(i);
+    });
+    return monitors.length > 0 ? monitors : null;
+}
+
+// Counted up when the monitors change: Muffin then drops the inhibitions
+// per monitor (its indices may mean other monitors), so the ones taken before
+// are not given back (see init())
+let _monitorsGeneration = 0;
+
+// Properties that don't move what an actor draws; animating any other may
+// take it onto another monitor
+const STILL_PROPERTIES = ['opacity', 'color', 'background-color',
+                          'border-color', 'text-color', 'selection-color',
+                          'cursor-color', 'brightness', 'contrast',
+                          'saturation', 'factor', 'sigma', 'radius',
+                          'visible', 'reactive'];
+
+function _normalizePropertyName(name) {
+    // @effects.name.prop and @constraints...: the property is last
+    name = name.split('.').pop();
+    return name.replace(/_/g, '-').replace(/[A-Z]/g, c => '-' + c.toLowerCase());
+}
+
+// Keeps fullscreen windows from being unredirected while @actor animates: on
+// the monitors it is drawn on (more as it moves onto them, see
+// _trackUnredirectForActor()), or on all of them if those are unknown or if
+// Muffin can't inhibit per monitor. Returns what
+// _enableUnredirectForMonitors() undoes.
+function _disableUnredirectForActor(actor) {
+    let monitors = null;
+
+    if (Meta.disable_unredirect_for_monitor) {
+        try {
+            monitors = _getAnimationMonitors(actor);
+        } catch (e) {
+            global.logError(e);
+        }
+    }
+
+    if (monitors)
+        monitors.forEach(i => Meta.disable_unredirect_for_monitor(global.display, i));
+    else
+        Meta.disable_unredirect_for_display(global.display);
+    return { monitors, generation: _monitorsGeneration };
+}
+
+// For an animation that moves @actor: the monitors it moves onto are
+// inhibited too, until it ends. Frames come before the actor is laid out
+// at its new place, so also where it is heading: its last move, twice over.
+function _trackUnredirectForActor(inhibit, actor) {
+    if (!inhibit || !inhibit.monitors ||
+        inhibit.generation !== _monitorsGeneration)
+        return;
+
+    const Main = imports.ui.main;
+    let layoutManager = Main.layoutManager;
+    if (!layoutManager)
+        return;
+
+    // A panel slides within its own monitor's edge (see
+    // _getAnimationMonitors())
+    const Panel = imports.ui.panel;
+    for (let a = actor; a; a = a.get_parent()) {
+        if ((a._delegate || a) instanceof Panel.Panel)
+            return;
+    }
+
+    let monitors = null;
+    try {
+        monitors = _getAnimationMonitors(actor);
+    } catch (e) {
+        return;
+    }
+    if (!monitors) {
+        // no size, or between monitors: no move to go by next frame
+        inhibit.lastRect = null;
+        return;
+    }
+
+    let [x, y] = actor.get_transformed_position();
+    let [w, h] = actor.get_transformed_size();
+    let last = inhibit.lastRect;
+    inhibit.lastRect = [x, y, w, h];
+    if (last) {
+        let ax = x + 2 * (x - last[0]);
+        let ay = y + 2 * (y - last[1]);
+        let aw = Math.max(w + 2 * (w - last[2]), 0);
+        let ah = Math.max(h + 2 * (h - last[3]), 0);
+        layoutManager.monitors.forEach((monitor, i) => {
+            if (!monitors.includes(i) &&
+                ax < monitor.x + monitor.width && ax + aw > monitor.x &&
+                ay < monitor.y + monitor.height && ay + ah > monitor.y)
+                monitors.push(i);
+        });
+    }
+
+    monitors.forEach(i => {
+        if (!inhibit.monitors.includes(i)) {
+            Meta.disable_unredirect_for_monitor(global.display, i);
+            inhibit.monitors.push(i);
+        }
+    });
+}
+
+// For an animation that moves @actor: the monitors where it ends up are
+// inhibited from the start (a fast move may get there in a frame or two), by
+// the final values of its moves
+function _inhibitEndOfMove(inhibit, actor) {
+    if (!inhibit || !inhibit.monitors)
+        return;
+
+    const Main = imports.ui.main;
+    let layoutManager = Main.layoutManager;
+    if (!layoutManager)
+        return;
+
+    // A panel slides within its own monitor's edge
+    const Panel = imports.ui.panel;
+    for (let a = actor; a; a = a.get_parent()) {
+        if ((a._delegate || a) instanceof Panel.Panel)
+            return;
+    }
+
+    let dx = 0, dy = 0;
+    try {
+        for (let [prop, axis] of [['x', 'x'], ['y', 'y'],
+                                  ['translation-x', 'x'], ['translation-y', 'y']]) {
+            let transition = actor.get_transition(prop);
+            if (!transition)
+                continue;
+            let final = transition.get_interval().peek_final_value();
+            let current = actor[prop.replace('-', '_')];
+            if (typeof final != 'number' || typeof current != 'number')
+                continue;
+            if (axis == 'x')
+                dx += final - current;
+            else
+                dy += final - current;
+        }
+    } catch (e) {
+        return;
+    }
+    if (dx == 0 && dy == 0)
+        return;
+
+    // The move is in the parent's units: scaled as the parent is drawn
+    let parent = actor.get_parent();
+    if (parent && parent.width > 0 && parent.height > 0) {
+        let [pw, ph] = parent.get_transformed_size();
+        dx *= pw / parent.width;
+        dy *= ph / parent.height;
+    }
+
+    // From where it is to where it ends up: the monitors on the way too.
+    // The box moving along that path overlaps a monitor when its corner's
+    // path crosses the monitor grown by the box's size (to its left and top).
+    let [x, y] = actor.get_transformed_position();
+    let [w, h] = actor.get_transformed_size();
+    layoutManager.monitors.forEach((monitor, i) => {
+        if (inhibit.monitors.includes(i))
+            return;
+
+        let [t0, t1] = [0, 1];
+        let clip = (p, q) => {
+            if (p == 0)
+                return q > 0;
+            let t = q / p;
+            if (p < 0) {
+                if (t > t1)
+                    return false;
+                t0 = Math.max(t0, t);
+            } else {
+                if (t < t0)
+                    return false;
+                t1 = Math.min(t1, t);
+            }
+            return true;
+        };
+        if (clip(-dx, x - (monitor.x - w)) &&
+            clip(dx, monitor.x + monitor.width - x) &&
+            clip(-dy, y - (monitor.y - h)) &&
+            clip(dy, monitor.y + monitor.height - y) &&
+            t0 < t1) {
+            Meta.disable_unredirect_for_monitor(global.display, i);
+            inhibit.monitors.push(i);
+        }
+    });
+}
+
+function _enableUnredirectForMonitors(inhibit) {
+    if (!inhibit.monitors)
+        Meta.enable_unredirect_for_display(global.display);
+    else if (inhibit.generation === _monitorsGeneration)
+        inhibit.monitors.forEach(i => Meta.enable_unredirect_for_monitor(global.display, i));
+}
+
+function _movesActor(propNames) {
+    return propNames.some(name =>
+        !STILL_PROPERTIES.includes(_normalizePropertyName(name)));
+}
+
 function _easeActor(actor, params) {
     params = {
         repeatCount: 0,
@@ -152,16 +382,26 @@ function _easeActor(actor, params) {
         actor.set_easing_mode(params.mode);
     delete params.mode;
 
+    let monitors = null;
+    // the animated properties (the callbacks aren't taken out yet)
+    const moves = _movesActor(Object.keys(params).filter(k => !/^on[A-Z]/.test(k)));
     const prepare = () => {
-        Meta.disable_unredirect_for_display(global.display);
+        monitors = _disableUnredirectForActor(actor);
+        if (moves)
+            _inhibitEndOfMove(monitors, actor);
         global.begin_work();
     };
     const cleanup = () => {
-        Meta.enable_unredirect_for_display(global.display);
+        _enableUnredirectForMonitors(monitors);
         global.end_work();
     };
     let callback = _makeEaseCallback(params, cleanup);
-    let updateCallback = _makeFrameCallback(params);
+    let frameCallback = _makeFrameCallback(params);
+    let updateCallback = (t, timeIndex) => {
+        if (moves)
+            _trackUnredirectForActor(monitors, actor);
+        frameCallback(t, timeIndex);
+    };
 
     // cancel overwritten transitions
     let animatedProps = Object.keys(params).map(p => p.replace('_', '-', 'g'));
@@ -231,16 +471,25 @@ function _easeActorProperty(actor, propName, target, params) {
     if (actor instanceof Clutter.Actor && !actor.mapped)
         duration = 0;
 
+    let monitors = null;
+    const moves = _movesActor([propName]);
     const prepare = () => {
-        Meta.disable_unredirect_for_display(global.display);
+        monitors = _disableUnredirectForActor(actor);
+        if (moves)
+            _inhibitEndOfMove(monitors, actor);
         global.begin_work();
     };
     const cleanup = () => {
-        Meta.enable_unredirect_for_display(global.display);
+        _enableUnredirectForMonitors(monitors);
         global.end_work();
     };
     let callback = _makeEaseCallback(params, cleanup);
-    let updateCallback = _makeFrameCallback(params);
+    let frameCallback = _makeFrameCallback(params);
+    let updateCallback = (t, timeIndex) => {
+        if (moves)
+            _trackUnredirectForActor(monitors, actor);
+        frameCallback(t, timeIndex);
+    };
 
     // cancel overwritten transition
     actor.remove_transition(propName);
@@ -280,6 +529,12 @@ function _easeActorProperty(actor, propName, target, params) {
 }
 
 function init() {
+    // Connected before the layout manager's handler, which may start
+    // animations for the new monitors
+    Meta.MonitorManager.get().connect('monitors-changed', () => {
+        _monitorsGeneration++;
+    });
+
     // Add some bindings to the global JS namespace; (gjs keeps the web
     // browser convention of having that namespace be called 'window'.)
     Object.defineProperty(window, 'global', {
