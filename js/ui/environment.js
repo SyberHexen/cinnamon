@@ -116,6 +116,65 @@ function _getPropertyTarget(actor, propName) {
     throw new Error(`Invalid property name ${propName}`);
 }
 
+// The monitors an animation of @actor is drawn on, or null if that is unknown
+function _getAnimationMonitors(actor) {
+    const Main = imports.ui.main;
+    let layoutManager = Main.layoutManager;
+
+    // Animations before the layout exists (startup) inhibit everywhere
+    if (!layoutManager || !(actor instanceof Clutter.Actor))
+        return null;
+
+    const Panel = imports.ui.panel;
+
+    // A hidden panel and its contents are off-screen, next to its monitor
+    for (let a = actor; a; a = a.get_parent()) {
+        let owner = a._delegate || a;
+        if (owner instanceof Panel.Panel)
+            return owner.monitorIndex >= 0 && owner.monitorIndex < layoutManager.monitors.length
+                ? [owner.monitorIndex] : null;
+    }
+
+    let [x, y] = actor.get_transformed_position();
+    let [w, h] = actor.get_transformed_size();
+    if (!(w > 0 && h > 0))
+        return null;
+
+    let monitors = [];
+    layoutManager.monitors.forEach((monitor, i) => {
+        if (x < monitor.x + monitor.width && x + w > monitor.x &&
+            y < monitor.y + monitor.height && y + h > monitor.y)
+            monitors.push(i);
+    });
+    return monitors.length > 0 ? monitors : null;
+}
+
+// Keeps fullscreen windows from being unredirected while @actor animates: on
+// the monitors it is drawn on, or on all of them if those are unknown. Returns
+// what _enableUnredirectForMonitors() undoes.
+function _disableUnredirectForActor(actor) {
+    let monitors = null;
+
+    try {
+        monitors = _getAnimationMonitors(actor);
+    } catch (e) {
+        global.logError(e);
+    }
+
+    if (monitors)
+        monitors.forEach(i => Meta.disable_unredirect_for_monitor(global.display, i));
+    else
+        Meta.disable_unredirect_for_display(global.display);
+    return monitors;
+}
+
+function _enableUnredirectForMonitors(monitors) {
+    if (monitors)
+        monitors.forEach(i => Meta.enable_unredirect_for_monitor(global.display, i));
+    else
+        Meta.enable_unredirect_for_display(global.display);
+}
+
 function _easeActor(actor, params) {
     params = {
         repeatCount: 0,
@@ -152,12 +211,13 @@ function _easeActor(actor, params) {
         actor.set_easing_mode(params.mode);
     delete params.mode;
 
+    let monitors = null;
     const prepare = () => {
-        Meta.disable_unredirect_for_display(global.display);
+        monitors = _disableUnredirectForActor(actor);
         global.begin_work();
     };
     const cleanup = () => {
-        Meta.enable_unredirect_for_display(global.display);
+        _enableUnredirectForMonitors(monitors);
         global.end_work();
     };
     let callback = _makeEaseCallback(params, cleanup);
@@ -231,12 +291,13 @@ function _easeActorProperty(actor, propName, target, params) {
     if (actor instanceof Clutter.Actor && !actor.mapped)
         duration = 0;
 
+    let monitors = null;
     const prepare = () => {
-        Meta.disable_unredirect_for_display(global.display);
+        monitors = _disableUnredirectForActor(actor);
         global.begin_work();
     };
     const cleanup = () => {
-        Meta.enable_unredirect_for_display(global.display);
+        _enableUnredirectForMonitors(monitors);
         global.end_work();
     };
     let callback = _makeEaseCallback(params, cleanup);
