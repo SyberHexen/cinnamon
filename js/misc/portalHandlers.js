@@ -1,6 +1,8 @@
 // -*- mode: js; js-indent-level: 4; indent-tabs-mode: nil -*-
 
+const Clutter = imports.gi.Clutter;
 const Gio = imports.gi.Gio;
+const GObject = imports.gi.GObject;
 const GLib = imports.gi.GLib;
 const Gdk = imports.gi.Gdk;
 const Gtk = imports.gi.Gtk;
@@ -58,6 +60,12 @@ const CinnamonPortalIface =
                 <arg type="s" name="shortcut_id" /> \
                 <arg type="u" name="timestamp" /> \
             </signal> \
+            <signal name="ShortcutDeactivated"> \
+                <arg type="s" name="owner" /> \
+                <arg type="s" name="shortcut_id" /> \
+                <arg type="u" name="timestamp" /> \
+            </signal> \
+            <property name="ReportsRelease" type="b" access="read" /> \
         </interface> \
     </node>';
 
@@ -83,8 +91,16 @@ var CinnamonPortalHandler = class CinnamonPortalHandler {
 
         /* org.freedesktop.impl.portal.GlobalShortcuts: the keybindings the
          * portal grabbed, by owner (the portal's session) */
+        /* owner -> Map of shortcut id -> accelerator action */
         this._shortcutGrabs = new Map();
-        this._nextShortcutGrab = 0;
+        /* accelerator action -> { owner, id, accelerator, held } */
+        this._shortcutActions = new Map();
+
+        global.display.connect('accelerator-activated',
+                               (display, action, device, time) => this._onAccelerator(action, time, true));
+        if (this.ReportsRelease)
+            global.display.connect('accelerator-deactivated',
+                                   (display, action, device, time) => this._onAccelerator(action, time, false));
         /* Muffin's action ids of the shortcuts we let go; Muffin looks keys up
          * in a table it rebuilds when idle, so for a moment they still show
          * up there. Ids are never reused. */
@@ -259,6 +275,12 @@ var CinnamonPortalHandler = class CinnamonPortalHandler {
         invocation.return_value(this._thumbnailVariant(result));
     }
 
+    /* Whether ShortcutDeactivated is sent when a shortcut's key is let go:
+     * with a Muffin that reports accelerator releases (its port of Mutter's) */
+    get ReportsRelease() {
+        return GObject.signal_lookup('accelerator-deactivated', Meta.Display) !== 0;
+    }
+
     /* Window lists, window and screen contents and global key grabs are
      * only for the portal backend, which asks the user first. */
     _isFromPortal(invocation) {
@@ -293,19 +315,88 @@ var CinnamonPortalHandler = class CinnamonPortalHandler {
         return false;
     }
 
-    _ungrabShortcuts(owner) {
-        const names = this._shortcutGrabs.get(owner);
+    /* A portal shortcut pressed or, with a Muffin that reports it, released.
+     * Without release reports every press is passed on. */
+    _onAccelerator(action, time, pressed) {
+        const shortcut = this._shortcutActions.get(action);
 
-        if (!names)
+        if (!shortcut)
             return;
 
-        const keybindingManager = imports.ui.main.keybindingManager;
-        for (let name of names) {
-            const [actionId] = keybindingManager._lookupEntry(name);
-            if (actionId !== Meta.KeyBindingAction.NONE)
-                this._releasedActions.add(actionId);
-            keybindingManager.removeHotKey(name);
+        if (this.ReportsRelease) {
+            if (shortcut.held === pressed)
+                return;
+            shortcut.held = pressed;
+        } else if (!pressed) {
+            return;
         }
+
+        this._dbusImpl.emit_signal(pressed ? 'ShortcutActivated' : 'ShortcutDeactivated',
+                                   new GLib.Variant('(ssu)', [shortcut.owner, shortcut.id, time]));
+    }
+
+    /* Pressed while a Cinnamon menu or popup has the keyboard (see
+     * Main._stageEventHandler()), not repeating: Muffin doesn't see that
+     * press, so its release isn't known; reported pressed and released */
+    _onModalAccelerator(action) {
+        const event = Clutter.get_current_event();
+        const time = event ? event.get_time() : global.get_current_time();
+
+        if (event && (event.get_flags() & Clutter.EventFlags.REPEATED))
+            return;
+
+        // held already (on another keyboard): it stays so
+        const shortcut = this._shortcutActions.get(action);
+        if (shortcut && shortcut.held)
+            return;
+
+        this._onAccelerator(action, time, true);
+        if (this.ReportsRelease)
+            this._onAccelerator(action, time, false);
+    }
+
+    _grabShortcut(owner, id, accelerator) {
+        /* An accelerator, as GNOME Shell grabs them: pressed and, with a
+         * Muffin that reports it, released (see _onAccelerator()). Muffin
+         * refuses keys a binding has. */
+        const action = global.display.grab_accelerator(accelerator,
+                                                       Meta.KeyBindingFlags.IGNORE_AUTOREPEAT);
+        if (action === Meta.KeyBindingAction.NONE)
+            return action;
+
+        this._shortcutActions.set(action, { owner, id, accelerator, held: false });
+
+        /* Allowed with a menu or popup open too, as Cinnamon's own shortcuts:
+         * there Cinnamon's keyboard handler finds it here */
+        imports.ui.main.keybindingManager.bindings.set(action, {
+            name: Meta.external_binding_name_for_action(action),
+            bindings: [accelerator],
+            callback: () => this._onModalAccelerator(action),
+            allowedModes: Cinnamon.ActionMode.NORMAL | Cinnamon.ActionMode.POPUP,
+        });
+        return action;
+    }
+
+    _ungrabShortcut(action) {
+        const shortcut = this._shortcutActions.get(action);
+
+        // let go of while held: its release won't come anymore
+        if (shortcut && shortcut.held && this.ReportsRelease)
+            this._onAccelerator(action, global.get_current_time(), false);
+        this._shortcutActions.delete(action);
+        imports.ui.main.keybindingManager.bindings.delete(action);
+        global.display.ungrab_accelerator(action);
+        this._releasedActions.add(action);
+    }
+
+    _ungrabShortcuts(owner) {
+        const grabs = this._shortcutGrabs.get(owner);
+
+        if (!grabs)
+            return;
+
+        for (let action of grabs.values())
+            this._ungrabShortcut(action);
         this._shortcutGrabs.delete(owner);
     }
 
@@ -381,33 +472,39 @@ var CinnamonPortalHandler = class CinnamonPortalHandler {
             return;
 
         const [owner, shortcuts] = params;
-        const keybindingManager = imports.ui.main.keybindingManager;
-        const names = [];
+        const previous = this._shortcutGrabs.get(owner) || new Map();
+        const grabs = new Map();
         const failed = [];
 
-        this._ungrabShortcuts(owner);
+        /* A shortcut grabbed with the same keys stays as it is (held or
+         * not): the others are let go of first, so their keys are free */
+        const wanted = new Map(shortcuts.map(([id, accelerator]) => [id, accelerator.trim()]));
+        for (let [id, action] of previous) {
+            const shortcut = this._shortcutActions.get(action);
+            if (shortcut && wanted.get(id) === shortcut.accelerator) {
+                grabs.set(id, action);
+            } else {
+                this._ungrabShortcut(action);
+            }
+        }
+        this._shortcutGrabs.set(owner, grabs);
 
-        for (let [id, accelerator] of shortcuts) {
-            accelerator = accelerator.trim();
+        for (let [id, accelerator] of wanted) {
+            if (grabs.has(id))
+                continue;
+
             if (!accelerator || this._isAcceleratorTaken(accelerator)) {
                 failed.push(id);
                 continue;
             }
 
-            const name = 'portal-shortcut-' + this._nextShortcutGrab++;
-            /* The time of the key press being handled */
-            const callback = () => {
-                this._dbusImpl.emit_signal('ShortcutActivated',
-                                           new GLib.Variant('(ssu)', [owner, id, global.get_current_time()]));
-            };
-
-            if (keybindingManager.addHotKeyArray(name, [accelerator], callback))
-                names.push(name);
-            else
+            const action = this._grabShortcut(owner, id, accelerator);
+            if (action === Meta.KeyBindingAction.NONE)
                 failed.push(id);
+            else
+                grabs.set(id, action);
         }
 
-        this._shortcutGrabs.set(owner, names);
         invocation.return_value(new GLib.Variant('(as)', [failed]));
     }
 
