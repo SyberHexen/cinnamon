@@ -3,7 +3,7 @@
 import gi
 gi.require_version('Cvc', '1.0')
 gi.require_version('Gtk', '3.0')
-from gi.repository import Gtk, Cvc, Gdk, GdkPixbuf, Gio, Pango
+from gi.repository import Gtk, Cvc, Gdk, GdkPixbuf, Gio, GLib, Pango
 from bin.SettingsWidgets import SidePage, GSettingsSoundFileChooser
 from xapp.GSettingsWidgets import *
 from bin import util
@@ -13,6 +13,9 @@ CINNAMON_DESKTOP_SOUNDS = "org.cinnamon.desktop.sound"
 OVERAMPLIFICATION_KEY = "allow-amplified-volume"
 OVERAMPLIFICATION_MIC_KEY = "allow-amplified-mic"
 HIDDEN_DEVICES_KEY = "hidden-devices"
+COMBINED_OUTPUTS_KEY = "combined-outputs"
+# cinnamon-settings-daemon makes a sink with this name and the group's id for each combined output
+COMBINED_SINK_PREFIX = "cinnamon_combined_"
 
 DECAY_STEP = .15
 
@@ -315,6 +318,64 @@ class BalanceBar(Slider):
             value = value * self.norm
         getattr(self.channelMap, "set_"+self.type)(value)
 
+class CombinedMemberBar(Slider):
+    """ The volume of one device a combined output plays on, kept in the combined-outputs key """
+    def __init__(self, module, groupId, key, sizeGroup):
+        self.module = module
+        self.groupId = groupId
+        self.key = key
+
+        super(CombinedMemberBar, self).__init__("", _("Softer"), _("Louder"), 0, 100, sizeGroup, 1, 5)
+        self.set_spacing(0)
+        self.set_border_width(2)
+        self.set_margin_left(23)
+        self.set_margin_right(23)
+
+        self.muteImage = Gtk.Image.new_from_icon_name("xsi-audio-volume-high-symbolic", 1)
+        self.muteSwitch = Gtk.ToggleButton()
+        self.muteSwitch.set_image(self.muteImage)
+        self.muteSwitch.set_relief(Gtk.ReliefStyle.NONE)
+        self.leftBox.pack_start(self.muteSwitch, False, False, 0)
+
+        removeButton = Gtk.Button.new_from_icon_name("xsi-list-remove-symbolic", 1)
+        removeButton.set_relief(Gtk.ReliefStyle.NONE)
+        removeButton.set_tooltip_text(_("Stop playing on this device"))
+        removeButton.connect("clicked", lambda *a: self.module.removeCombinedMember(self.groupId, self.key))
+        self.rightBox.pack_end(removeButton, False, False, 0)
+
+        self.muteHandlerId = self.muteSwitch.connect("toggled", self.onMuteToggled)
+        self.adjustmentHandlerId = self.adjustment.connect("value-changed", self.onVolumeChanged)
+        self.show_all()
+
+    def update(self, name, present, volume, muted):
+        self.adjustment.handler_block(self.adjustmentHandlerId)
+        self.adjustment.set_value(round(volume * 100))
+        self.adjustment.handler_unblock(self.adjustmentHandlerId)
+
+        self.muteSwitch.handler_block(self.muteHandlerId)
+        self.muteSwitch.set_active(muted)
+        self.muteSwitch.handler_unblock(self.muteHandlerId)
+
+        if muted:
+            self.muteImage.set_from_icon_name("xsi-audio-volume-muted-symbolic", 1)
+            self.muteSwitch.set_tooltip_text(_("Click to unmute"))
+            status = _("Muted")
+        else:
+            self.muteImage.set_from_icon_name("xsi-audio-volume-high-symbolic", 1)
+            self.muteSwitch.set_tooltip_text(_("Click to mute"))
+            status = "%d%%" % round(volume * 100)
+
+        if present:
+            self.label.set_label("%s: %s" % (name, status))
+        else:
+            self.label.set_label(_("%s: not connected") % name)
+
+    def onVolumeChanged(self, adjustment):
+        self.module.setCombinedMember(self.groupId, self.key, volume=self.adjustment.get_value() / 100)
+
+    def onMuteToggled(self, button):
+        self.module.setCombinedMember(self.groupId, self.key, muted=button.get_active())
+
 class VolumeLevelBar(SettingsWidget):
     def __init__(self, sizeGroup):
         super(VolumeLevelBar, self).__init__()
@@ -494,6 +555,9 @@ class Module:
         keywords = _("sound, media, music, speakers, audio, microphone, headphone")
         self.sidePage = SidePage(_("Sound"), "cs-sound", keywords, content_box, module=self)
         self.sound_settings = Gio.Settings(CINNAMON_DESKTOP_SOUNDS)
+        # an older cinnamon-desktop has no combined outputs
+        self.hasCombinedOutputs = self.sound_settings.props.settings_schema.has_key(COMBINED_OUTPUTS_KEY)
+        self.pendingCombinedOutput = None
 
     def on_module_selected(self):
         if not self.loaded:
@@ -536,6 +600,9 @@ class Module:
         outputSection = page.add_section(_("Device"))
         outputSection.add_row(self.outputSelector)
         outputSection.add_row(self.buildShowHiddenSwitch("output"))
+
+        if self.hasCombinedOutputs:
+            self.buildCombinedSection(page)
 
         devSettings = page.add_section(_("Device settings"))
 
@@ -765,6 +832,9 @@ class Module:
             item.connect("activate", lambda *a: self.setDeviceHidden(key, True))
             item.set_sensitive(row[3] != getattr(self, direction+"Id", None))
         menu.append(item)
+        if direction == "output" and self.hasCombinedOutputs:
+            menu.append(Gtk.SeparatorMenuItem())
+            self.addCombinedOutputItems(menu, key)
         menu.show_all()
         menu.attach_to_widget(view, None)
         menu.popup_at_pointer(event)
@@ -822,6 +892,12 @@ class Module:
 
         if direction == "input":
             self.checkInputState()
+        elif self.hasCombinedOutputs:
+            # a combined output made from this window: play on it
+            if self.pendingCombinedOutput is not None and self.combinedIdFromKey(key) == self.pendingCombinedOutput:
+                self.pendingCombinedOutput = None
+                self.controller.change_output(device)
+            self.updateCombinedSection()
 
     def deviceRemoved(self, c, deviceId, direction):
         store = getattr(self, direction+"DeviceList")
@@ -830,6 +906,8 @@ class Module:
                 store.remove(row.iter)
                 if direction == "input":
                     self.checkInputState()
+                elif self.hasCombinedOutputs:
+                    self.updateCombinedSection()
                 return
 
     def checkInputState(self):
@@ -849,6 +927,9 @@ class Module:
         self.selectActiveDevice("output")
 
         self.setChannelMap()
+
+        if self.hasCombinedOutputs:
+            self.updateCombinedSection()
 
     def activeInputUpdate(self, c, deviceId):
         self.inputId = deviceId
@@ -890,6 +971,11 @@ class Module:
         stream = self.controller.lookup_stream_id(deviceId)
 
         if stream in self.controller.get_sink_inputs():
+            # streams without a client belong to the sound server's modules, like the ones
+            # a combined output plays on its devices with (the sound applet leaves them out too)
+            if stream.props.is_virtual:
+                return
+
             name = stream.props.name
 
             # FIXME: We use to filter out by PA_PROP_APPLICATION_ID.  But
@@ -939,3 +1025,264 @@ class Module:
             self.appStack.set_visible_child_name("noAppsMessage")
         else:
             self.appStack.set_visible_child_name("appSettings")
+
+    # Combined outputs: groups of outputs that play the same sound at once. They are kept in the
+    # combined-outputs key, as their devices' keys with a volume and mute each, and
+    # cinnamon-settings-daemon makes a sink for each, which is listed as an output like any other.
+
+    def combinedIdFromKey(self, key):
+        prefix = "::" + COMBINED_SINK_PREFIX
+        if key and key.startswith(prefix):
+            return key[len(prefix):]
+        return None
+
+    def getCombinedOutputs(self):
+        return [[groupId, [list(member) for member in members]]
+                for groupId, members in self.sound_settings.get_value(COMBINED_OUTPUTS_KEY).unpack()]
+
+    def setCombinedOutputs(self, groups):
+        value = [(groupId, [(key, float(volume), bool(muted)) for key, volume, muted in members])
+                 for groupId, members in groups]
+        self.sound_settings.set_value(COMBINED_OUTPUTS_KEY, GLib.Variant("a(sa(sdb))", value))
+
+    def findOutputRow(self, key):
+        for row in self.outputDeviceList:
+            if row[1] == key:
+                return row
+        return None
+
+    def isPlayableOutput(self, device):
+        # A device has a sink to play on when its card's profile is active, and for one of
+        # the ports of a sink, while it is the sink's active port: only then can it be
+        # part of a combined output (other ports of a card are listed all the same).
+        stream = self.controller.get_stream_from_device(device) if device is not None else None
+        if stream is None:
+            return False
+        if device.get_port():
+            port = stream.get_port()
+            return port is not None and port.port == device.get_port()
+        return True
+
+    def getOutputName(self, key):
+        # the device's name, as listed above, and whether it can be played on
+        row = self.findOutputRow(key)
+        device = self.controller.lookup_output_id(row[3]) if row is not None else None
+        if self.isPlayableOutput(device):
+            if device.get_origin():
+                return "%s (%s)" % (device.get_description(), device.get_origin()), True
+            return device.get_description(), True
+
+        # not connected: all there is, is the key
+        origin, _sep, port = key.partition(":")
+        if not origin:
+            return port.lstrip(":"), False
+        return "%s (%s)" % (origin, port), False
+
+    def getActiveOutputKey(self):
+        for row in self.outputDeviceList:
+            if row[3] == getattr(self, "outputId", None):
+                return row[1]
+        return None
+
+    def getCombinableOutputs(self, exclude):
+        # the outputs a combined output can play on: one per sink, but no combined outputs
+        # (hidden devices can be played on too)
+        outputs = []
+        for row in self.outputDeviceList:
+            key = row[1]
+            device = self.controller.lookup_output_id(row[3])
+            if key and key not in exclude and self.combinedIdFromKey(key) is None and self.isPlayableOutput(device):
+                outputs.append((key, self.getOutputName(key)[0]))
+        return outputs
+
+    def buildCombinedSection(self, page):
+        self.combinedGroupId = None
+        self.combinedBars = {}
+        self.combinedSizeGroup = Gtk.SizeGroup.new(Gtk.SizeGroupMode.HORIZONTAL)
+
+        self.combinedSection = page.add_section(_("Plays on"))
+        self.combinedBox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.combinedSection.add_row(self.combinedBox)
+
+        buttonBox = Gtk.Box(spacing=6)
+        buttonBox.set_border_width(5)
+        buttonBox.set_margin_left(20)
+        buttonBox.set_margin_right(20)
+        button = Gtk.Button(label=_("Add device..."))
+        button.connect("clicked", self.onAddCombinedMemberClicked)
+        buttonBox.pack_start(button, False, False, 0)
+        button = Gtk.Button(label=_("Remove combined output"))
+        button.connect("clicked", lambda *a: self.removeCombinedOutput(self.combinedGroupId))
+        buttonBox.pack_end(button, False, False, 0)
+        self.combinedSection.add_row(buttonBox)
+
+        # only shown while a combined output is the active one
+        self.combinedSection.show_all()
+        self.combinedSection.set_no_show_all(True)
+        self.combinedSection.hide()
+
+        self.sound_settings.connect("changed::" + COMBINED_OUTPUTS_KEY, self.updateCombinedSection)
+
+    def updateCombinedSection(self, *args):
+        groupId = self.combinedIdFromKey(self.getActiveOutputKey())
+        group = None
+        for candidate in self.getCombinedOutputs():
+            if candidate[0] == groupId:
+                group = candidate
+
+        if group is None:
+            self.combinedGroupId = None
+            self.combinedSection.hide()
+            return
+
+        keys = [member[0] for member in group[1]]
+        if groupId != self.combinedGroupId or keys != list(self.combinedBars.keys()):
+            # other members: list them anew (only then, not while a slider moves)
+            self.combinedGroupId = groupId
+            for child in self.combinedBox.get_children():
+                child.destroy()
+            self.combinedBars = {}
+            for key in keys:
+                if self.combinedBars:
+                    separator = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)
+                    separator.show()
+                    self.combinedBox.pack_start(separator, False, False, 0)
+                bar = CombinedMemberBar(self, groupId, key, self.combinedSizeGroup)
+                self.combinedBox.pack_start(bar, False, False, 0)
+                self.combinedBars[key] = bar
+
+        for key, volume, muted in group[1]:
+            name, present = self.getOutputName(key)
+            self.combinedBars[key].update(name, present, volume, muted)
+
+        self.combinedSection.show()
+
+    def addCombinedOutputItems(self, menu, key):
+        groupId = self.combinedIdFromKey(key)
+        exclude = [key]
+        if groupId is not None:
+            for group in self.getCombinedOutputs():
+                if group[0] == groupId:
+                    exclude = [member[0] for member in group[1]]
+
+        submenu = Gtk.Menu()
+        for otherKey, name in self.getCombinableOutputs(exclude):
+            item = Gtk.MenuItem(label=name)
+            item.connect("activate", lambda w, otherKey=otherKey: self.alsoPlayOn(key, otherKey))
+            submenu.append(item)
+
+        # a device without a sink (another port or profile) cannot be played on with others
+        row = self.findOutputRow(key)
+        playable = row is not None and self.isPlayableOutput(self.controller.lookup_output_id(row[3]))
+
+        item = Gtk.MenuItem(label=_("Also play on"))
+        item.set_submenu(submenu)
+        item.set_sensitive(playable and len(submenu.get_children()) > 0)
+        menu.append(item)
+
+        if groupId is not None:
+            item = Gtk.MenuItem(label=_("Remove combined output"))
+            item.connect("activate", lambda *a: self.removeCombinedOutput(groupId))
+            menu.append(item)
+
+    def alsoPlayOn(self, key, otherKey):
+        groups = self.getCombinedOutputs()
+        groupId = self.combinedIdFromKey(key)
+
+        if groupId is not None:
+            # one more device for a combined output
+            for group in groups:
+                if group[0] == groupId and otherKey not in [member[0] for member in group[1]]:
+                    group[1].append([otherKey, 1.0, False])
+            self.setCombinedOutputs(groups)
+            return
+
+        # a new combined output of the two, unless there is one already, and play on it
+        keys = sorted([key, otherKey])
+        for group in groups:
+            if sorted(member[0] for member in group[1]) == keys:
+                groupId = group[0]
+
+        if groupId is None:
+            ids = [group[0] for group in groups]
+            groupId = GLib.uuid_string_random().split("-")[0]
+            while groupId in ids:
+                groupId = GLib.uuid_string_random().split("-")[0]
+            groups.append([groupId, [[key, 1.0, False], [otherKey, 1.0, False]]])
+            self.setCombinedOutputs(groups)
+
+        self.activateCombinedOutput(groupId)
+
+    def activateCombinedOutput(self, groupId):
+        row = self.findOutputRow("::" + COMBINED_SINK_PREFIX + groupId)
+        device = self.controller.lookup_output_id(row[3]) if row is not None else None
+        if device is not None:
+            self.controller.change_output(device)
+        else:
+            # cinnamon-settings-daemon makes it in a moment
+            self.pendingCombinedOutput = groupId
+
+    def onAddCombinedMemberClicked(self, button):
+        if self.combinedGroupId is None:
+            return
+
+        menu = Gtk.Menu()
+        for otherKey, name in self.getCombinableOutputs(list(self.combinedBars.keys())):
+            item = Gtk.MenuItem(label=name)
+            item.connect("activate", lambda w, otherKey=otherKey: self.alsoPlayOn("::" + COMBINED_SINK_PREFIX + self.combinedGroupId, otherKey))
+            menu.append(item)
+
+        if not menu.get_children():
+            item = Gtk.MenuItem(label=_("No other output devices"))
+            item.set_sensitive(False)
+            menu.append(item)
+
+        menu.show_all()
+        menu.attach_to_widget(button, None)
+        menu.popup_at_widget(button, Gdk.Gravity.SOUTH_WEST, Gdk.Gravity.NORTH_WEST, None)
+
+    def setCombinedMember(self, groupId, key, volume=None, muted=None):
+        groups = self.getCombinedOutputs()
+        for group in groups:
+            if group[0] != groupId:
+                continue
+            for member in group[1]:
+                if member[0] == key:
+                    if volume is not None:
+                        member[1] = volume
+                    if muted is not None:
+                        member[2] = muted
+        self.setCombinedOutputs(groups)
+
+    def removeCombinedMember(self, groupId, key):
+        groups = self.getCombinedOutputs()
+        for group in groups:
+            if group[0] == groupId:
+                group[1] = [member for member in group[1] if member[0] != key]
+                if len(group[1]) < 2:
+                    # one device left: no combined output any more
+                    self.removeCombinedOutput(group[0])
+                    return
+        self.setCombinedOutputs(groups)
+
+    def removeCombinedOutput(self, groupId):
+        if groupId is None:
+            return
+
+        groups = self.getCombinedOutputs()
+        removed = [group for group in groups if group[0] == groupId]
+        if not removed:
+            return
+
+        # when it plays, carry on playing on the first of its devices that is there
+        if self.combinedIdFromKey(self.getActiveOutputKey()) == groupId:
+            for key, volume, muted in removed[0][1]:
+                row = self.findOutputRow(key)
+                device = self.controller.lookup_output_id(row[3]) if row is not None else None
+                if device is not None:
+                    self.controller.change_output(device)
+                    break
+
+        if self.pendingCombinedOutput == groupId:
+            self.pendingCombinedOutput = None
+        self.setCombinedOutputs([group for group in groups if group[0] != groupId])

@@ -42,6 +42,9 @@ const CINNAMON_DESKTOP_SOUNDS = "org.cinnamon.desktop.sound";
 const OVERAMPLIFICATION_KEY = "allow-amplified-volume";
 const OVERAMPLIFICATION_MIC_KEY = "allow-amplified-mic";
 const HIDDEN_DEVICES_KEY = "hidden-devices";
+const COMBINED_OUTPUTS_KEY = "combined-outputs";
+// cinnamon-settings-daemon makes a sink with this name and the group's id for each combined output
+const COMBINED_SINK_PREFIX = "cinnamon_combined_";
 
 class ControlButton {
     constructor(icon, tooltip, callback, small = false) {
@@ -262,6 +265,57 @@ class VolumeSlider extends PopupMenu.PopupSliderMenuItem {
                 icon = "high";
         }
         return this.isMic? "xsi-microphone-sensitivity-" + icon : "xsi-audio-volume-" + icon;
+    }
+}
+
+// The volume of one device a combined output plays on, kept in the combined-outputs key
+class CombinedMemberSlider extends PopupMenu.PopupSliderMenuItem {
+    constructor(applet, key, name) {
+        super(0);
+        this.applet = applet;
+        this.key = key;
+        this.name = name;
+        this._volume = 1;
+        this._muted = false;
+
+        this.tooltip = new Tooltips.Tooltip(this.actor, name);
+
+        this.icon = new St.Icon({ icon_name: "xsi-audio-volume-high", icon_type: St.IconType.SYMBOLIC, icon_size: 16 });
+        this.icon.reactive = true;
+        this.icon.track_hover = true;
+        this.icon.connect('button-press-event', (actor, event) => {
+            if (event.get_button() === 1) {
+                this.applet._setCombinedMember(this.key, null, !this._muted);
+                return Clutter.EVENT_STOP;
+            }
+            return Clutter.EVENT_PROPAGATE;
+        });
+
+        this.label = new St.Label({ text: name, y_align: Clutter.ActorAlign.CENTER });
+
+        this.removeActor(this._slider);
+        this.addActor(this.icon, {span: 0});
+        this.addActor(this.label, {span: 0});
+        this.addActor(this._slider, {span: -1, expand: true});
+
+        this.connect("value-changed", () => {
+            let muted = this._value < 0.005;
+            this.applet._setCombinedMember(this.key, muted ? 0 : this._value, muted);
+        });
+    }
+
+    setState(volume, muted) {
+        this._volume = volume;
+        this._muted = muted;
+
+        let value = muted ? 0 : Math.min(volume, 1);
+        let level = value < 0.005 ? "muted" : value < 1/3 ? "low" : value < 2/3 ? "medium" : "high";
+
+        this.icon.icon_name = "xsi-audio-volume-" + level;
+        this.tooltip.set_text(this.name + ": " + (muted ? _("Muted") : Math.round(volume * 100) + "%"));
+        if (this._dragging)
+            this.tooltip.show();
+        this.setValue(value);
     }
 }
 
@@ -947,6 +1001,9 @@ class CinnamonSoundApplet extends Applet.TextIconApplet {
         this._devices = [];
         this._activeDeviceIds = { output: null, input: null };
         this._shownDevices = { output: 0, input: 0 };
+        this._combinedGroupId = null;
+        this._combinedMembers = "";
+        this._combinedSliders = {};
         this._recordingAppsNum = 0;
 
         this._output = null;
@@ -1037,6 +1094,11 @@ class CinnamonSoundApplet extends Applet.TextIconApplet {
         ];
         this._on_overamplification_change(false);
         this._on_mic_overamplification_change(false);
+
+        // an older cinnamon-desktop has no combined outputs
+        this._combinedOutputsId = 0;
+        if (this._sound_settings.settings_schema.has_key(COMBINED_OUTPUTS_KEY))
+            this._combinedOutputsId = this._sound_settings.connect("changed::" + COMBINED_OUTPUTS_KEY, () => this._updateCombinedOutput());
     }
 
     _setKeybinding() {
@@ -1084,6 +1146,10 @@ class CinnamonSoundApplet extends Applet.TextIconApplet {
         for (let id of this._soundSettingsIds)
             this._sound_settings.disconnect(id);
         this._soundSettingsIds = [];
+        if (this._combinedOutputsId) {
+            this._sound_settings.disconnect(this._combinedOutputsId);
+            this._combinedOutputsId = 0;
+        }
         if (this.hideSystray)
             this.unregisterSystrayIcons();
         if (this._iconTimeoutId) {
@@ -1449,6 +1515,12 @@ class CinnamonSoundApplet extends Applet.TextIconApplet {
         this._outputVolumeSection.connect("values-changed", (...args) => this._outputValuesChanged(...args));
 
         this.menu.addMenuItem(this._outputVolumeSection);
+
+        // the devices a combined output plays on, when it is the output
+        this._combinedOutputSection = new PopupMenu.PopupMenuSection();
+        this._combinedOutputSection.actor.hide();
+        this.menu.addMenuItem(this._combinedOutputSection);
+
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
 
         this.menu.addSettingsAction(_("Sound Settings"), 'sound');
@@ -1569,6 +1641,83 @@ class CinnamonSoundApplet extends Applet.TextIconApplet {
         } else {
             this.setIcon("xsi-audio-volume-muted-symbolic", "output");
         }
+
+        this._updateCombinedOutput();
+    }
+
+    // When the output is a combined output, a slider for each of its devices that is there.
+    _updateCombinedOutput() {
+        if (!this._combinedOutputsId)
+            return;
+
+        let groupId = null;
+        let name = this._output ? this._output.name : null;
+        if (name && name.startsWith(COMBINED_SINK_PREFIX))
+            groupId = name.slice(COMBINED_SINK_PREFIX.length);
+
+        let members = [];
+        if (groupId !== null) {
+            let groups = this._sound_settings.get_value(COMBINED_OUTPUTS_KEY).deep_unpack();
+            let group = groups.find(group => group[0] === groupId);
+            for (let [key, volume, muted] of (group ? group[1] : [])) {
+                let device = this._devices.find(device => device.type === "output" && device.key === key);
+                if (device && this._isPlayableOutput(this._control.lookup_output_id(device.id)))
+                    members.push({ key: key, name: device.name, volume: volume, muted: muted });
+            }
+        }
+
+        // other devices: new sliders (only then, not while one moves)
+        let memberList = members.map(member => member.key + "\n" + member.name).join("\n");
+        if (groupId !== this._combinedGroupId || memberList !== this._combinedMembers) {
+            this._combinedOutputSection.removeAll();
+            this._combinedSliders = {};
+            this._combinedGroupId = groupId;
+            this._combinedMembers = memberList;
+
+            for (let member of members) {
+                let slider = new CombinedMemberSlider(this, member.key, member.name);
+                this._combinedOutputSection.addMenuItem(slider);
+                this._combinedSliders[member.key] = slider;
+            }
+        }
+
+        for (let member of members)
+            this._combinedSliders[member.key].setState(member.volume, member.muted);
+
+        this._combinedOutputSection.actor.visible = members.length > 0;
+    }
+
+    // Whether a device has a sink to play on: its card's profile is active, and if it is
+    // one of a sink's ports, it is the sink's active port.
+    _isPlayableOutput(device) {
+        let stream = device ? this._control.get_stream_from_device(device) : null;
+        if (!stream)
+            return false;
+        if (device.port_name) {
+            let port = stream.get_port();
+            return port !== null && port.port === device.port_name;
+        }
+        return true;
+    }
+
+    _setCombinedMember(key, volume, muted) {
+        let groups = this._sound_settings.get_value(COMBINED_OUTPUTS_KEY).deep_unpack();
+
+        for (let group of groups) {
+            if (group[0] !== this._combinedGroupId)
+                continue;
+
+            for (let member of group[1]) {
+                if (member[0] !== key)
+                    continue;
+                if (volume !== null)
+                    member[1] = volume;
+                if (muted !== null)
+                    member[2] = muted;
+            }
+        }
+
+        this._sound_settings.set_value(COMBINED_OUTPUTS_KEY, new GLib.Variant("a(sa(sdb))", groups));
     }
 
     _readInput() {
@@ -1611,9 +1760,11 @@ class CinnamonSoundApplet extends Applet.TextIconApplet {
         selectItem.menu.addMenuItem(item);
 
         let key = this._getDeviceKey(device);
-        this._devices.push({id: id, type: type, item: item, key: key});
+        this._devices.push({id: id, type: type, item: item, key: key, name: device.description});
 
         this._updateDeviceVisibility(type);
+        if (type === "output")
+            this._updateCombinedOutput();
     }
 
     // The same key as the sound settings: card description and port. Devices without
@@ -1663,6 +1814,8 @@ class CinnamonSoundApplet extends Applet.TextIconApplet {
 
                 this._devices.splice(i, 1);
                 this._updateDeviceVisibility(type);
+                if (type === "output")
+                    this._updateCombinedOutput();
                 break;
             }
         }
