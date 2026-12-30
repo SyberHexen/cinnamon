@@ -194,7 +194,8 @@ var CinnamonPortalHandler = class CinnamonPortalHandler {
 
     /* org.freedesktop.impl.portal.ScreenCast: the windows that can be shared,
      * by the ID org.cinnamon.Muffin.ScreenCast RecordWindow takes (the same
-     * as org.gnome.Shell.Introspect.GetWindows) */
+     * as org.gnome.Shell.Introspect.GetWindows), with their process for
+     * sharing an application's sound alone */
     GetWindowsAsync(params, invocation) {
         if (!this._isFromPortal(invocation))
             return;
@@ -223,6 +224,7 @@ var CinnamonPortalHandler = class CinnamonPortalHandler {
                 'app-id': GLib.Variant.new_string(app ? app.get_id() : ''),
                 'wm-class': GLib.Variant.new_string(window.get_wm_class() || ''),
                 'client-type': GLib.Variant.new_uint32(window.get_client_type()),
+                'pid': GLib.Variant.new_uint32(Math.max(window.get_pid(), 0)),
                 'is-hidden': GLib.Variant.new_boolean(window.minimized),
                 'has-focus': GLib.Variant.new_boolean(window === focus),
                 'width': GLib.Variant.new_uint32(rect.width),
